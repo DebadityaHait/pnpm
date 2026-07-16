@@ -1,4 +1,5 @@
 import path from 'node:path'
+import util from 'node:util'
 
 import { pickRegistryForPackage } from '@pnpm/config.pick-registry-for-package'
 import { PnpmError } from '@pnpm/error'
@@ -63,7 +64,11 @@ import {
   pickPackage,
   type PickPackageOptions,
 } from './pickPackage.js'
-import { pickPackageFromMeta, pickVersionByVersionRange } from './pickPackageFromMeta.js'
+import {
+  pickPackageFromMeta,
+  type PickPackageFromMetaOptions,
+  pickVersionByVersionRange,
+} from './pickPackageFromMeta.js'
 import { failIfTrustDowngraded } from './trustChecks.js'
 import { MINIMUM_RELEASE_AGE_VIOLATION_CODE } from './violationCodes.js'
 import { whichVersionIsPinned } from './whichVersionIsPinned.js'
@@ -354,10 +359,10 @@ function stripLockfileVersionPins (selectors?: VersionSelectors): VersionSelecto
  * version its range admits. Surface that once per package: reaching the
  * newer version everywhere is an override's job, not an update's.
  *
- * The baseline for "held back" is the pick with only the non-pin selectors
+ * The baseline for "held back" is the maturity-aware pick with only the non-pin selectors
  * applied — `range`/`tag` selectors such as the `pnpm audit --fix`
  * vulnerability penalties steer the baseline too, so the warning never
- * recommends a version those selectors avoid.
+ * recommends a version those selectors or the publication cutoff avoid.
  *
  * The recommended override is scoped to the declared range being resolved
  * (`name@<range>`), so applying it can never violate any consumer's range:
@@ -366,7 +371,7 @@ function stripLockfileVersionPins (selectors?: VersionSelectors): VersionSelecto
  */
 function warnOnceOnHeldBackUpdate (
   ctx: Pick<ResolveFromNpmContext, 'warnedHeldBackUpdates'>,
-  opts: Pick<ResolveFromNpmOptions, 'updateRequested' | 'preferredVersions'>,
+  opts: Pick<ResolveFromNpmOptions, 'publishedBy' | 'publishedByExclude' | 'updateRequested' | 'preferredVersions'>,
   spec: RegistryPackageSpec,
   meta: PackageMeta,
   pickedVersion: string
@@ -381,16 +386,33 @@ function warnOnceOnHeldBackUpdate (
     nonPinSelectors ??= Object.create(null) as VersionSelectors
     nonPinSelectors[selector] = value
   }
-  const preferred = pickVersionByVersionRange({
-    meta,
-    versionRange: spec.fetchSpec,
+  const preferred = pickHeldBackBaseline({
     preferredVersionSelectors: nonPinSelectors,
-  })
+    publishedBy: opts.publishedBy,
+    publishedByExclude: opts.publishedByExclude,
+  }, meta, spec)
   if (preferred == null || preferred === pickedVersion) return
   const key = `${spec.name}@${spec.fetchSpec}:${pickedVersion}<${preferred}`
   if (ctx.warnedHeldBackUpdates.has(key)) return
   ctx.warnedHeldBackUpdates.add(key)
   globalWarn(`"${spec.name}@${spec.fetchSpec}" was updated to ${pickedVersion}, not ${preferred}, to match the version preferred by your manifests and already installed dependencies. To use ${preferred}, add an override to pnpm-workspace.yaml: overrides: { "${spec.name}@${spec.fetchSpec}": "${preferred}" }`)
+}
+
+function pickHeldBackBaseline (
+  opts: PickPackageFromMetaOptions,
+  meta: PackageMeta,
+  spec: RegistryPackageSpec
+): string | undefined {
+  try {
+    return pickPackageFromMeta(pickVersionByVersionRange, opts, meta, spec)?.version
+  } catch (err: unknown) {
+    if (!util.types.isNativeError(err) || !('code' in err) || err.code !== 'ERR_PNPM_MISSING_TIME') {
+      throw err
+    }
+    return pickPackageFromMeta(pickVersionByVersionRange, {
+      preferredVersionSelectors: opts.preferredVersionSelectors,
+    }, meta, spec)?.version
+  }
 }
 
 function isNpmSpec (query: LatestQuery, defaultRegistry: string): boolean {

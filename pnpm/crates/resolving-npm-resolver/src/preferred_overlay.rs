@@ -1,12 +1,15 @@
 use crate::pick_package_from_meta::{
-    PickVersionByVersionRangeOptions, RegistryPackageSpec, RegistryPackageSpecType,
-    pick_version_by_version_range,
+    PickPackageFromMetaError, PickPackageFromMetaOptions, RegistryPackageSpec,
+    RegistryPackageSpecType, pick_package_from_meta, pick_version_by_version_range,
 };
 use pacquet_registry::Package;
 use pacquet_resolving_resolver_base::{
     ResolveOptions, VersionSelectorEntry, VersionSelectorType, VersionSelectors,
 };
 use std::sync::Mutex;
+
+#[cfg(test)]
+mod tests;
 
 /// The picker's preferred selectors for `name` with the per-level
 /// overlay folded in: each overlay version joins as a plain `version`
@@ -45,10 +48,11 @@ static WARNED_HELD_BACK: std::sync::LazyLock<Mutex<indexmap::IndexSet<String>>> 
 /// Surface that once per `(name, range, picked, preferred)`: reaching
 /// the newer version everywhere is an override's job, not an update's.
 ///
-/// The baseline for "held back" is the pick with only the non-pin
+/// The baseline for "held back" is the maturity-aware pick with only the non-pin
 /// selectors applied — `range`/`tag` selectors such as the
 /// `pnpm audit --fix` vulnerability penalties steer the baseline too,
-/// so the warning never recommends a version those selectors avoid.
+/// so the warning never recommends a version those selectors or the
+/// publication cutoff avoid.
 ///
 /// The recommended override is scoped to the declared range being
 /// resolved (`name@<range>`), so applying it can never violate any
@@ -70,14 +74,31 @@ pub(crate) fn warn_once_on_held_back_update(
         .filter(|(_, entry)| entry.selector_type() != VersionSelectorType::Version)
         .map(|(selector, entry)| (selector.clone(), entry.clone()))
         .collect();
-    let Some(preferred) = pick_version_by_version_range(&PickVersionByVersionRangeOptions {
-        meta,
-        version_range: &spec.fetch_spec,
+    let picker_opts = PickPackageFromMetaOptions {
         preferred_version_selectors: (!non_pin_selectors.is_empty()).then_some(&non_pin_selectors),
-        published_by: None,
-    }) else {
-        return;
+        published_by: opts.published_by,
+        published_by_exclude: opts.published_by_exclude.as_ref(),
     };
+    let preferred =
+        match pick_package_from_meta(pick_version_by_version_range, &picker_opts, meta, spec) {
+            Ok(Some(preferred)) => preferred,
+            Err(PickPackageFromMetaError::MissingTime { .. }) => {
+                let Ok(Some(preferred)) = pick_package_from_meta(
+                    pick_version_by_version_range,
+                    &PickPackageFromMetaOptions {
+                        preferred_version_selectors: picker_opts.preferred_version_selectors,
+                        ..PickPackageFromMetaOptions::default()
+                    },
+                    meta,
+                    spec,
+                ) else {
+                    return;
+                };
+                preferred
+            }
+            _ => return,
+        };
+    let preferred = preferred.version.to_string();
     if preferred == picked_version {
         return;
     }
